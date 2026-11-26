@@ -1,0 +1,1515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM Roofline Analyzer</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:       #07090f;
+  --surface:  #0d1117;
+  --surface2: #111827;
+  --border:   #1c2538;
+  --border2:  #263044;
+  --text:     #e8edf5;
+  --muted:    #7a8fa8;
+  --dim:      #3d5068;
+  --accent:   #00c896;
+  --accent-h: #00ab80;
+  --accent2:  #7c5cfc;
+}
+
+body {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ── Sidebar ── */
+.sidebar {
+  width: 300px;
+  min-width: 280px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border2) transparent;
+  display: block;   /* block so sections stack and scroll naturally */
+  padding: 8px;
+}
+
+/* ── Sections ── */
+.sec {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: visible;   /* don't clip expanding content */
+  margin-bottom: 6px;
+}
+.sec:last-child { margin-bottom: 0; }
+.sec-hdr {
+  padding: 7px 10px;
+  background: #111827;
+  font-weight: 600;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+  border-radius: 7px;    /* matches .sec when body is hidden */
+}
+.sec-hdr:not(.collapsed) { border-radius: 7px 7px 0 0; }
+.sec-hdr svg { flex-shrink: 0; opacity: 0.7; }
+.sec-hdr .caret { margin-left: auto; transition: transform .15s; font-size: 10px; }
+.sec-hdr.collapsed .caret { transform: rotate(-90deg); }
+.sec-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.sec-body.hidden { display: none; }
+
+/* ── Form controls ── */
+.field { display: flex; flex-direction: column; gap: 2px; }
+.field > label { font-size: 10.5px; color: var(--muted); }
+input, select, textarea {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 5px 8px;
+  font-size: 12px;
+  font-family: inherit;
+  width: 100%;
+  transition: border-color .15s;
+}
+input:focus, select:focus { outline: none; border-color: var(--accent); }
+textarea { height: 68px; resize: vertical; font-family: monospace; font-size: 11px; }
+input[type=number] { -moz-appearance: textfield; }
+input[type=number]::-webkit-inner-spin-button { opacity: .5; }
+select option { background: var(--surface2); }
+
+.row { display: flex; gap: 6px; }
+.row .field { flex: 1; }
+
+.btn {
+  padding: 5px 10px; border-radius: 4px; border: none;
+  cursor: pointer; font-size: 11.5px; font-weight: 500; transition: background .15s;
+}
+.btn-primary { background: var(--accent); color: #fff; }
+.btn-primary:hover { background: var(--accent-h); }
+.btn-sec { background: var(--border2); color: var(--text); border: 1px solid var(--border2); }
+.btn-sec:hover { background: #374155; }
+.btn-sm { padding: 4px 9px; font-size: 11px; }
+.fetch-row { display: flex; gap: 5px; }
+.fetch-row input { flex: 1; }
+
+/* Range rows */
+.rrow { display: flex; align-items: center; gap: 7px; }
+.rrow input[type=range] { flex: 1; accent-color: var(--accent); }
+.rval { width: 52px; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; color: var(--text); flex-shrink: 0; }
+
+/* Toggle */
+.toggle-row { display: flex; align-items: center; gap: 8px; }
+.toggle-row > label { flex: 1; font-size: 12px; color: #cbd5e1; cursor: pointer; }
+.toggle { position: relative; width: 32px; height: 18px; flex-shrink: 0; }
+.toggle input { opacity: 0; width: 0; height: 0; }
+.tog-slider {
+  position: absolute; inset: 0; background: var(--border2);
+  border-radius: 10px; cursor: pointer; transition: background .2s;
+}
+.tog-slider::before {
+  content: ''; position: absolute;
+  width: 12px; height: 12px; left: 3px; bottom: 3px;
+  background: #fff; border-radius: 50%; transition: transform .2s;
+}
+.toggle input:checked + .tog-slider { background: var(--accent); }
+.toggle input:checked + .tog-slider::before { transform: translateX(14px); }
+
+.hint { font-size: 10px; color: var(--dim); }
+.divider { border: none; border-top: 1px solid var(--border); margin: 2px 0; }
+
+/* ── Main area ── */
+.main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border2) transparent;
+  padding: 12px;
+  gap: 9px;
+  min-width: 0;
+}
+
+/* Top bar */
+.top-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 11px;
+  font-size: 11.5px;
+  color: var(--dim);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Metrics */
+.metrics { display: flex; flex-wrap: wrap; gap: 7px; }
+.mc {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 11px;
+  min-width: 108px;
+}
+.mc-label { font-size: 9.5px; color: var(--dim); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 2px; }
+.mc-val { font-size: 17px; font-weight: 700; line-height: 1.2; }
+.mc-unit { font-size: 10px; color: var(--muted); font-weight: 400; }
+.mc.warn .mc-val { color: #f59e0b; }
+.mc.ok   .mc-val { color: #34d399; }
+.mc.info .mc-val { color: #60a5fa; }
+.mc.err  .mc-val { color: #f87171; }
+
+/* Chart */
+.chart-wrap {
+  flex: 1;
+  min-height: 280px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  position: relative;
+}
+
+/* Table panel */
+.tbl-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+}
+.tbl-title {
+  font-size: 10.5px; color: var(--muted); font-weight: 600;
+  text-transform: uppercase; letter-spacing: .5px; margin-bottom: 6px;
+}
+.op-tbl { width: 100%; border-collapse: collapse; font-size: 11px; }
+.op-tbl th { padding: 3px 7px; text-align: left; color: var(--dim); font-weight: 500; border-bottom: 1px solid var(--border); }
+.op-tbl td { padding: 3px 7px; border-bottom: 1px solid var(--surface2); }
+.op-tbl tr:last-child td { border-bottom: none; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+
+/* Badges */
+.badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 600; }
+.b-blue   { background: #1e3a5f; color: #60a5fa; }
+.b-green  { background: #0d2d1e; color: #34d399; }
+.b-yellow { background: #2d2000; color: #f59e0b; }
+.b-purple { background: #2a1a3e; color: #c084fc; }
+.b-red    { background: #2d1010; color: #f87171; }
+
+/* SD method-specific param visibility */
+.sd-param-block { display: flex; flex-direction: column; gap: 7px; margin-top: 4px; }
+
+/* ── Docs panel ── */
+.docs-panel { background:var(--surface); border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+.docs-toggle { padding:8px 12px; background:#111827; font-weight:600; font-size:11px; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:7px; user-select:none; }
+.docs-toggle:hover { background:#1a2235; }
+.docs-caret { margin-left:auto; transition:transform .15s; }
+.docs-toggle.open .docs-caret { transform:rotate(180deg); }
+.docs-body { padding:14px; }
+.docs-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(380px, 1fr)); gap:12px; }
+.docs-block { background:var(--surface2); border:1px solid var(--border); border-radius:7px; padding:12px 14px; }
+.docs-block-title { font-weight:700; font-size:11.5px; color:var(--text); margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+.docs-text { font-size:11.5px; color:#94a3b8; line-height:1.65; }
+.docs-text p { margin-bottom:8px; }
+.docs-text p:last-child { margin-bottom:0; }
+.docs-text strong { color:var(--text); font-weight:600; }
+.docs-text em { color:var(--muted); font-style:italic; }
+.docs-mono { font-family:ui-monospace,monospace; font-size:10.5px; background:#07090f; color:#60a5fa; padding:1px 5px; border-radius:3px; }
+.docs-tbl { width:100%; border-collapse:collapse; font-size:10.5px; margin-top:4px; }
+.docs-tbl th { padding:3px 7px; text-align:left; color:var(--dim); font-weight:500; border-bottom:1px solid var(--border); }
+.docs-tbl td { padding:3px 7px; color:#94a3b8; border-bottom:1px solid #0d1117; }
+.docs-tbl tr:last-child td { border-bottom:none; }
+.tag-mem { display:inline-block; padding:0 5px; border-radius:3px; font-size:10px; font-weight:600; background:#002d1e; color:#00c896; }
+.tag-comp { display:inline-block; padding:0 5px; border-radius:3px; font-size:10px; font-weight:600; background:#1e3a5f; color:#60a5fa; }
+.tag-ridge { color:#00c896; font-weight:700; }
+.tag-green { display:inline-block; padding:0 5px; border-radius:3px; font-size:10px; font-weight:600; background:#0d2d1e; color:#34d399; }
+.tag-yellow { display:inline-block; padding:0 5px; border-radius:3px; font-size:10px; font-weight:600; background:#2d2000; color:#f59e0b; }
+.tag-purple { display:inline-block; padding:0 5px; border-radius:3px; font-size:10px; font-weight:600; background:#2a1a3e; color:#c084fc; }
+
+/* ── vLLM command input ── */
+.cmd-input {
+  font-family: ui-monospace, 'Cascadia Code', monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  height: 130px;
+  background: #03060d;
+  border-color: var(--border2);
+  color: #7dd3c0;
+  resize: vertical;
+}
+.cmd-input::placeholder { color: #2a3f52; }
+.cmd-input:focus { border-color: var(--accent); color: #a8f0e0; }
+</style>
+</head>
+<body>
+<div style="display:flex;width:100%;height:100%;overflow:hidden">
+
+<!-- ══════════════ SIDEBAR ══════════════ -->
+<div class="sidebar">
+
+  <!-- vLLM Command Parser -->
+  <div class="sec" id="sec-vllm">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span>vLLM Command</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="field">
+        <label>Paste docker run / vllm serve command</label>
+        <textarea id="vllmCmd" class="cmd-input" rows="7" spellcheck="false" placeholder="docker run --gpus all \
+  vllm/vllm-openai:latest \
+  --model Qwen/Qwen3-8B \
+  --dtype fp8 \
+  --kv-cache-dtype fp8 \
+  --tensor-parallel-size 2 \
+  --max-num-seqs 256 \
+  --max-num-batched-tokens 8192"></textarea>
+      </div>
+      <button class="btn btn-primary" style="width:100%" onclick="parseVLLMCmd()">Auto-fill from command</button>
+      <div id="parseStatus" class="hint" style="display:none"></div>
+    </div>
+  </div>
+
+  <!-- Model Config -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      <span>Model Config</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="field">
+        <label>HuggingFace Repo ID</label>
+        <div class="fetch-row">
+          <input id="hfRepo" placeholder="Qwen/Qwen3-8B">
+          <button class="btn btn-primary btn-sm" onclick="fetchHF()">Fetch</button>
+        </div>
+      </div>
+      <div id="fetchHint" class="hint" style="display:none"></div>
+      <hr class="divider">
+      <div class="field">
+        <label>Paste / upload config.json</label>
+        <textarea id="configJson" placeholder='{"hidden_size": 4096, "num_hidden_layers": 32, ...}'></textarea>
+        <div style="display:flex;gap:5px;margin-top:4px">
+          <button class="btn btn-sec btn-sm" onclick="parseJson()">Parse</button>
+          <label class="btn btn-sec btn-sm" style="cursor:pointer">
+            Upload <input type="file" accept=".json" style="display:none" onchange="uploadJson(this)">
+          </label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hardware -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M9 2v2M15 20v2M9 20v2M2 15h2M2 9h2M20 15h2M20 9h2"/></svg>
+      <span>Hardware</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="row">
+        <div class="field">
+          <label>GPU Preset</label>
+          <select id="gpuPreset" onchange="onPreset()">
+            <option value="GB300">GB300 (Blackwell)</option>
+            <option value="H200_SXM">H200 SXM</option>
+            <option value="H100_SXM5" selected>H100 SXM5</option>
+            <option value="H100_PCIe">H100 PCIe</option>
+            <option value="A100_SXM4">A100 SXM4 80G</option>
+            <option value="A100_PCIe">A100 PCIe 80G</option>
+            <option value="A10G">A10G</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Tensor Parallel</label>
+          <select id="tp" onchange="update()">
+            <option value="1">TP=1</option>
+            <option value="2">TP=2</option>
+            <option value="4">TP=4</option>
+            <option value="8">TP=8</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label>Peak FLOPs (TFLOPS)</label>
+          <input type="number" id="peakFlops" value="3958" min="1" oninput="onCustom()">
+        </div>
+        <div class="field">
+          <label>Bandwidth (GB/s)</label>
+          <input type="number" id="peakBW" value="3350" min="1" oninput="onCustom()">
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label>VRAM per GPU (GB)</label>
+          <input type="number" id="vramGb" value="80" min="1" oninput="onCustom()">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Precision -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+      <span>Precision</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="row">
+        <div class="field">
+          <label>Weight / Compute</label>
+          <select id="wDtype" onchange="onDtype()">
+            <option value="fp16">FP16</option>
+            <option value="bf16">BF16</option>
+            <option value="fp8" selected>FP8</option>
+            <option value="int8">INT8/W8A8</option>
+            <option value="int4">INT4/W4A16</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>KV Cache</label>
+          <select id="kvDtype" onchange="update()">
+            <option value="fp16">FP16</option>
+            <option value="fp8" selected>FP8</option>
+            <option value="int8">INT8</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Workload -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/><line x1="2" y1="20" x2="22" y2="20"/></svg>
+      <span>Workload</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="field">
+        <label>Concurrent Decode Requests (B)</label>
+        <div class="rrow">
+          <input type="range" id="batchR" min="1" max="256" value="16" oninput="syn('batch','batchR')">
+          <input type="number" id="batch" value="16" min="1" class="rval" oninput="syn('batchR','batch')">
+        </div>
+      </div>
+      <div class="field">
+        <label>Context Length (tokens/req)</label>
+        <div class="rrow">
+          <input type="range" id="ctxR" min="512" max="131072" value="4096" step="512" oninput="syn('ctx','ctxR')">
+          <input type="number" id="ctx" value="4096" min="128" max="131072" class="rval" style="width:62px" oninput="syn('ctxR','ctx')">
+        </div>
+      </div>
+      <div class="field">
+        <label>Chunked-Prefill tokens per step</label>
+        <div class="rrow">
+          <input type="range" id="prefR" min="0" max="8192" value="0" step="128" oninput="syn('pref','prefR')">
+          <input type="number" id="pref" value="0" min="0" class="rval" oninput="syn('prefR','pref')">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Engine -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+      <span>Engine (vLLM)</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="row">
+        <div class="field">
+          <label>max-num-seqs</label>
+          <input type="number" id="maxSeqs" value="256" min="1" oninput="update()">
+        </div>
+        <div class="field">
+          <label>max-num-batched-tokens</label>
+          <input type="number" id="maxBatch" value="8192" min="1" oninput="update()">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Speculative Decoding -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span>Speculative Decoding</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="toggle-row">
+        <label for="sdOn">Enable Speculative Decoding</label>
+        <label class="toggle">
+          <input type="checkbox" id="sdOn" onchange="update()">
+          <span class="tog-slider"></span>
+        </label>
+      </div>
+
+      <!-- SD body — hidden when SD off -->
+      <div id="sdBody" style="display:none">
+        <div class="sd-param-block">
+
+          <div class="field">
+            <label>Method</label>
+            <select id="sdMethod" onchange="onSdMethod()">
+              <option value="dspark" selected>DSpark (vLLM native)</option>
+              <option value="mtp">MTP (built-in prediction heads)</option>
+              <option value="draft">Draft Model (separate)</option>
+              <option value="eagle">EAGLE / Medusa (aux model)</option>
+              <option value="ngram">NGram / Prompt Lookup</option>
+            </select>
+          </div>
+
+          <!-- DSpark params -->
+          <div id="pm-dspark" class="sd-param-block">
+            <div class="hint">vLLM-native SD (e.g. Inkling-2-Mini). Draft cost modeled as fixed overhead per step.</div>
+            <div class="field">
+              <label>Draft overhead per step (ms)</label>
+              <input type="number" id="draftMs" value="1.0" min="0" step="0.1" oninput="update()">
+            </div>
+          </div>
+
+          <!-- MTP params -->
+          <div id="pm-mtp" class="sd-param-block" style="display:none">
+            <div class="hint">Model predicts k tokens via k additional heads in one forward pass. Very low overhead.</div>
+            <div class="field">
+              <label>Number of MTP heads</label>
+              <div class="rrow">
+                <input type="range" id="mtpHR" min="1" max="8" value="1" oninput="syn('mtpH','mtpHR')">
+                <input type="number" id="mtpH" value="1" min="1" max="16" class="rval" oninput="syn('mtpHR','mtpH')">
+              </div>
+            </div>
+            <div class="hint">Overhead auto-calculated from head params (H × H × 2 per head).</div>
+          </div>
+
+          <!-- Draft Model params -->
+          <div id="pm-draft" class="sd-param-block" style="display:none">
+            <div class="hint">Separate smaller model runs k forward passes before each verify step.</div>
+            <div class="field">
+              <label>Draft model size (B params)</label>
+              <div class="rrow">
+                <input type="range" id="draftPR" min="0.1" max="10" value="0.5" step="0.1" oninput="syn('draftP','draftPR')">
+                <input type="number" id="draftP" value="0.5" min="0.05" step="0.1" class="rval" style="width:52px" oninput="syn('draftPR','draftP')">
+              </div>
+            </div>
+          </div>
+
+          <!-- EAGLE params -->
+          <div id="pm-eagle" class="sd-param-block" style="display:none">
+            <div class="hint">Auxiliary model predicts all k draft tokens in one pass using main model's hidden states.</div>
+            <div class="field">
+              <label>Aux model size (B params)</label>
+              <div class="rrow">
+                <input type="range" id="eaglePR" min="0.1" max="5" value="0.3" step="0.1" oninput="syn('eagleP','eaglePR')">
+                <input type="number" id="eagleP" value="0.3" min="0.05" step="0.1" class="rval" style="width:52px" oninput="syn('eaglePR','eagleP')">
+              </div>
+            </div>
+          </div>
+
+          <!-- NGram params -->
+          <div id="pm-ngram" class="sd-param-block" style="display:none">
+            <div class="hint">Draft from prompt n-grams / KV context. Near-zero draft cost but lower α. Works best on repetitive text.</div>
+          </div>
+
+          <hr class="divider">
+
+          <!-- Common SD params -->
+          <div class="field">
+            <label>Draft length k</label>
+            <div class="rrow">
+              <input type="range" id="kR" min="1" max="16" value="7" oninput="syn('kv','kR')">
+              <input type="number" id="kv" value="7" min="1" max="32" class="rval" oninput="syn('kR','kv')">
+            </div>
+          </div>
+          <div class="field">
+            <label>Acceptance rate model</label>
+            <select id="alphaModel" onchange="updateAlphaUI()">
+              <option value="const">Constant α</option>
+              <option value="geo">Geometric decay  α₁·β^(i−1)</option>
+              <option value="linear">Linear decay  α₁−δ·(i−1)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Base acceptance rate α₁</label>
+            <div class="rrow">
+              <input type="range" id="alphaR" min="0.05" max="0.99" step="0.01" value="0.7" oninput="syn('alpha','alphaR')">
+              <input type="number" id="alpha" value="0.70" min="0.01" max="1" step="0.01" class="rval" oninput="syn('alphaR','alpha')">
+            </div>
+          </div>
+          <div class="field" id="betaField" style="display:none">
+            <label>Decay factor β (geo)</label>
+            <div class="rrow">
+              <input type="range" id="betaR" min="0.5" max="0.999" step="0.001" value="0.9" oninput="syn('beta','betaR')">
+              <input type="number" id="beta" value="0.900" min="0.1" max="1" step="0.001" class="rval" oninput="syn('betaR','beta')">
+            </div>
+          </div>
+          <div class="field" id="deltaField" style="display:none">
+            <label>Decay step δ (linear)</label>
+            <div class="rrow">
+              <input type="range" id="deltaR" min="0" max="0.3" step="0.005" value="0.05" oninput="syn('delta','deltaR')">
+              <input type="number" id="delta" value="0.050" min="0" max="0.5" step="0.005" class="rval" oninput="syn('deltaR','delta')">
+            </div>
+          </div>
+          <div class="field" id="alphaPosViz" style="display:none">
+            <label style="margin-bottom:4px">α per position</label>
+            <canvas id="alphaPosCanvas" height="44" style="width:100%;border-radius:4px;background:#07090f"></canvas>
+          </div>
+        </div>
+      </div>
+      <!-- end sdBody -->
+    </div>
+  </div>
+
+  <!-- Calibration -->
+  <div class="sec">
+    <div class="sec-hdr" onclick="toggleSec(this)">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      <span>Calibration</span><span class="caret">▾</span>
+    </div>
+    <div class="sec-body">
+      <div class="field">
+        <label>MFU (Model FLOP Utilization)</label>
+        <div class="rrow">
+          <input type="range" id="mfuR" min="0.05" max="1" step="0.01" value="0.5" oninput="syn('mfu','mfuR')">
+          <input type="number" id="mfu" value="0.50" min="0.01" max="1" step="0.01" class="rval" oninput="syn('mfuR','mfu')">
+        </div>
+      </div>
+      <div class="field">
+        <label>MBU (Memory BW Utilization)</label>
+        <div class="rrow">
+          <input type="range" id="mbuR" min="0.05" max="1" step="0.01" value="0.8" oninput="syn('mbu','mbuR')">
+          <input type="number" id="mbu" value="0.80" min="0.01" max="1" step="0.01" class="rval" oninput="syn('mbuR','mbu')">
+        </div>
+      </div>
+      <div class="field">
+        <label>Fixed overhead per step (ms)</label>
+        <input type="number" id="fixedMs" value="2.0" min="0" step="0.1" oninput="update()" style="width:80px">
+      </div>
+    </div>
+  </div>
+
+</div>
+<!-- ══════════════ END SIDEBAR ══════════════ -->
+
+<!-- ══════════════ MAIN ══════════════ -->
+<div class="main">
+  <div class="top-bar" id="topBar">
+    <span>No model loaded — fetch from HuggingFace or paste config.json</span>
+  </div>
+
+  <div class="metrics" id="metrics"></div>
+
+  <div class="chart-wrap">
+    <canvas id="chart"></canvas>
+  </div>
+
+  <div class="tbl-panel">
+    <div class="tbl-title">Operator Breakdown — per step, all layers</div>
+    <table class="op-tbl">
+      <thead>
+        <tr>
+          <th>Operator</th>
+          <th>Tokens</th>
+          <th>AI (ops/B)</th>
+          <th>Time (ms)</th>
+          <th>%</th>
+          <th>Bound</th>
+        </tr>
+      </thead>
+      <tbody id="opBody">
+        <tr><td colspan="6" style="color:var(--dim);text-align:center;padding:10px">Load a model to see breakdown</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="docs-panel">
+    <div class="docs-toggle" onclick="toggleDocs(this)">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+      คำอธิบายพารามิเตอร์และวิธีใช้
+      <span class="docs-caret">▾</span>
+    </div>
+    <div class="docs-body" id="docsBody" style="display:none">
+      <div class="docs-grid">
+        <div class="docs-block">
+          <div class="docs-block-title">วิธีอ่าน Roofline Chart</div>
+          <div class="docs-text">
+            <p><strong>แกน X — Arithmetic Intensity (AI)</strong><br>วัดว่าต้องคำนวณกี่ FLOPs ต่อ 1 byte ที่อ่านจาก memory<br><span class="tag-mem">Memory-Bound</span> AI ต่ำ — อ่าน memory เยอะ คำนวณน้อย<br><span class="tag-comp">Compute-Bound</span> AI สูง — คำนวณเยอะ รอ memory น้อย</p>
+            <p><strong>เส้น Roofline</strong><br>• ส่วนเอียง (ซ้าย): perf = AI × BW_peak — ถูกจำกัดด้วย bandwidth<br>• ส่วนแบน (ขวา): perf = F_peak — ถูกจำกัดด้วย FLOPS</p>
+            <p><strong>Ridge Point <span class="tag-ridge">│</span></strong><br>จุดเปลี่ยน = F_peak ÷ BW_peak (ops/byte)<br>Operator ที่ AI &lt; ridge = <span class="tag-mem">Memory-Bound</span>，AI &gt; ridge = <span class="tag-comp">Compute-Bound</span><br><em>Decode Attention มี AI = 2×gqa/b_kv ซึ่งไม่ขึ้นกับ batch size จึง Memory-Bound เสมอ</em></p>
+            <p><strong>จุดสีบนกราฟ</strong><br>แต่ละจุดแทน operator ที่ Arithmetic Intensity จริง ถ้าอยู่ซ้ายของ ridge = Memory-Bound</p>
+          </div>
+        </div>
+        <div class="docs-block">
+          <div class="docs-block-title">Model Config</div>
+          <div class="docs-text">
+            <p><strong>HuggingFace Repo ID</strong><br>กรอก repo เช่น <span class="docs-mono">Qwen/Qwen3-8B</span> แล้วกด Fetch — ระบบดึง config.json ผ่าน CORS<br>ถ้า fetch ไม่ได้ให้ดาวน์โหลด config.json จาก HuggingFace แล้ว Upload หรือ Paste</p>
+            <p><strong>ตรวจจับอัตโนมัติ</strong><br>• <span class="tag-purple">MoE</span> — จำนวน expert, top-k routing, shared experts<br>• <span class="tag-green">GQA</span> — กลุ่ม KV heads (ลด KV memory และเพิ่ม AI ของ Attention)<br>• <span class="tag-yellow">MLA</span> — Multi-head Latent Attention (DeepSeek) ประมาณค่า<br>• <span class="tag-yellow">SWA ⚠</span> — Sliding Window Attention ยังไม่รองรับเต็มที่</p>
+          </div>
+        </div>
+        <div class="docs-block">
+          <div class="docs-block-title">Hardware &amp; Precision</div>
+          <div class="docs-text">
+            <p><strong>GPU Preset</strong><br>เลือก GPU จะ auto-fill TFLOPS ตาม weight dtype และ bandwidth<br>A100 ไม่รองรับ FP8 native — ใช้ FP8 ได้บน H100/H200/GB300 เท่านั้น</p>
+            <p><strong>Tensor Parallel (TP)</strong><br>Weight bytes ต่อ GPU = total_params × b_w ÷ TP<br>KV heads แบ่งตาม TP ด้วย (ต้องมี n_kv_heads ≥ TP)<br>all-reduce overhead ยังไม่ได้ model ใน tool นี้</p>
+            <p><strong>Precision dtype</strong></p>
+            <table class="docs-tbl">
+              <tr><th>dtype</th><th>bytes/param</th><th>FLOPS</th><th>หมายเหตุ</th></tr>
+              <tr><td>FP16/BF16</td><td>2</td><td>½ × peak</td><td>รองรับทุก GPU</td></tr>
+              <tr><td>FP8</td><td>1</td><td>peak</td><td>H100+ เท่านั้น</td></tr>
+              <tr><td>INT8/W8A8</td><td>1</td><td>peak INT8</td><td>weight+activation quant</td></tr>
+              <tr><td>INT4/W4A16</td><td>0.5</td><td>½ × peak</td><td>weight-only quant</td></tr>
+            </table>
+            <p style="margin-top:8px"><strong>KV Cache dtype</strong><br>ลด KV dtype → ลด VRAM และเพิ่ม AI ของ Decode Attention<br><span class="docs-mono">AI_attn = 2 × gqa / b_kv</span> — FP16→FP8: b_kv ลดครึ่ง, AI เพิ่ม 2×</p>
+          </div>
+        </div>
+        <div class="docs-block">
+          <div class="docs-block-title">Workload &amp; Engine</div>
+          <div class="docs-text">
+            <p><strong>Concurrent Decode Requests (B)</strong><br>• เพิ่ม B → AI ของ Linear layers = 2B/b_w ขึ้นใกล้ ridge<br>• AI ของ Decode Attention = 2×gqa/b_kv <em>ไม่ขึ้นกับ B เลย</em> → memory-bound เสมอ<br>• T* = ridge × b_w ÷ 2 คือ crossover batch size ของ linear layers</p>
+            <p><strong>Context Length</strong><br>VRAM ∝ B × context × n_kv × head_dim × 2 × b_kv × layers<br>TTFT ∝ context (prefill attention เป็น O(context²))</p>
+            <p><strong>Chunked-Prefill</strong><br>vLLM แทรก prefill เข้า decode step ด้วย <span class="docs-mono">--enable-chunked-prefill</span><br>Prefill มี AI สูงกว่า → step อาจกลาย compute-bound ทันทีทำให้ decode ช้าลง</p>
+            <p><strong>max-num-seqs / max-num-batched-tokens</strong><br>cap ของ effective batch size และ tokens ต่อ step ตามลำดับ<br><span class="docs-mono">B_eff = min(B, max-num-seqs, KV_capacity ÷ KV_per_request)</span></p>
+          </div>
+        </div>
+        <div class="docs-block">
+          <div class="docs-block-title">Speculative Decoding</div>
+          <div class="docs-text">
+            <p>draft เสนอ k token ล่วงหน้า → main model verify ทีเดียวใน 1 pass ด้วย batch T×(k+1)<br><strong>E[tokens/step]</strong> = 1 + α₁ + α₁α₂ + α₁α₂α₃ + … (product sum ถึง position k)<br>• <strong>Constant</strong>: α_i = α → closed-form = (1 − α^(k+1)) / (1 − α)<br>• <strong>Geometric decay</strong>: α_i = α₁·β^(i−1) → acceptance ลดลงเรื่อยๆ<br>• <strong>Linear decay</strong>: α_i = α₁ − δ·(i−1), clamp ≥ 0<br>ตัวอย่าง k=7, α₁=0.7, β=0.9 → E[tokens] ≈ 3.1 tok/req</p>
+            <table class="docs-tbl">
+              <tr><th>Method</th><th>Draft cost</th><th>α ทั่วไป</th><th>Use case</th></tr>
+              <tr><td>DSpark</td><td>user-defined ms</td><td>0.6–0.8</td><td>vLLM native</td></tr>
+              <tr><td>MTP</td><td>ต่ำมาก (1 pass)</td><td>0.8–0.95</td><td>DeepSeek-V3/R1, Llama-4</td></tr>
+              <tr><td>Draft Model</td><td>k × mini-model step</td><td>0.5–0.8</td><td>แยก draft model</td></tr>
+              <tr><td>EAGLE/Medusa</td><td>1 aux-model pass</td><td>0.7–0.9</td><td>auxiliary heads</td></tr>
+              <tr><td>NGram</td><td>~0 ms</td><td>0.4–0.7</td><td>repetitive text</td></tr>
+            </table>
+            <p style="margin-top:8px"><strong>SD ไม่คุ้มเมื่อ</strong><br>• MoE: verify k+1 tokens ต้องโหลด expert มากขึ้น — อาจช้ากว่าปกติที่ B=1–4<br>• Chunked prefill กำลัง inject — step compute-bound อยู่แล้ว<br>• α &lt; 0.5 หรือ k ยาวเกินไป — draft overhead ไม่คุ้ม<br>• ภาษาไทย/multilingual มักมี α ต่ำกว่า English เพราะ tokenization</p>
+          </div>
+        </div>
+        <div class="docs-block">
+          <div class="docs-block-title">Calibration &amp; ตีความผลลัพธ์</div>
+          <div class="docs-text">
+            <p><strong>MFU</strong> — สัดส่วน peak FLOPS จริง ทั่วไป 30–60%<br>ต่ำกว่า peak เพราะ kernel overhead, tile padding, MoE routing imbalance</p>
+            <p><strong>MBU</strong> — สัดส่วน peak bandwidth จริง ทั่วไป 70–90%<br>ต่ำกว่า peak เพราะ L2 cache hit, PagedAttention scatter/gather</p>
+            <p><strong>Fixed overhead</strong> — CPU scheduler, kernel launch, TP all-reduce, MoE all-to-all ทั่วไป 1–5 ms<br>วัดจาก profiler แล้วปรับ MFU/MBU ให้ตรงกับ operator breakdown จริง</p>
+            <p><strong>T* Crossover</strong> = ridge × b_w ÷ 2<br>ถ้า B &lt; T* → เพิ่ม batch ได้ throughput เกือบ linear<br>ถ้า B &gt; T* → compute saturate แล้ว ประโยชน์ของ batch ลดลง</p>
+            <p><strong>VRAM Estimate</strong> เป็น lower bound (weights + KV เท่านั้น)<br>ยังไม่นับ: activation ~0.5–2 GB, CUDA context ~0.5–1 GB, KV pool ที่ vLLM pre-allocate</p>
+            <p><strong>ยังไม่ได้ model</strong><br>TP all-reduce latency, MoE load imbalance, PagedAttention overhead, power/clock throttling</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<!-- ══════════════ END MAIN ══════════════ -->
+
+</div><!-- end flex root -->
+
+<script>
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// GPU PRESETS
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+const GPUS = {
+  GB300:     { name:'GB300 (Blackwell)',  fp8:4500, fp16:2250, bf16:2250, int8:4500, int4:9000, bw:8000, vram:288 },
+  H200_SXM:  { name:'H200 SXM',          fp8:3958, fp16:1979, bf16:1979, int8:3958, int4:7916, bw:4800, vram:141 },
+  H100_SXM5: { name:'H100 SXM5',         fp8:3958, fp16:1979, bf16:1979, int8:3958, int4:7916, bw:3350, vram:80  },
+  H100_PCIe: { name:'H100 PCIe',         fp8:3026, fp16:1513, bf16:1513, int8:3026, int4:6052, bw:2000, vram:80  },
+  A100_SXM4: { name:'A100 SXM4 80GB',    fp8:null, fp16:312,  bf16:312,  int8:624,  int4:1248, bw:2000, vram:80  },
+  A100_PCIe: { name:'A100 PCIe 80GB',    fp8:null, fp16:312,  bf16:312,  int8:624,  int4:1248, bw:1935, vram:80  },
+  A10G:      { name:'A10G',              fp8:null, fp16:31.2, bf16:31.2, int8:62.5, int4:125,  bw:600,  vram:24  },
+};
+
+const BYTES = { fp32:4, fp16:2, bf16:2, fp8:1, int8:1, int4:0.5 };
+
+let model = null;
+let chartInst = null;
+
+const SD_LABELS = { dspark:'DSpark', mtp:'MTP', draft:'Draft Model', eagle:'EAGLE', ngram:'NGram' };
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// UI HELPERS
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function toggleSec(hdr) {
+  const body = hdr.nextElementSibling;
+  const isHidden = body.classList.toggle('hidden');
+  hdr.classList.toggle('collapsed', isHidden);
+}
+
+function updateAlphaUI() {
+  const decay = document.getElementById('alphaModel').value;
+  document.getElementById('betaField').style.display   = decay === 'geo'    ? '' : 'none';
+  document.getElementById('deltaField').style.display  = decay === 'linear' ? '' : 'none';
+  document.getElementById('alphaPosViz').style.display = decay !== 'const'  ? '' : 'none';
+  update();
+}
+
+function drawAlphaCanvas(p) {
+  const viz = document.getElementById('alphaPosViz');
+  if (!p.sdOn || p.alphaModel === 'const') { viz.style.display = 'none'; return; }
+  viz.style.display = '';
+  const canvas = document.getElementById('alphaPosCanvas');
+  const alphas = getAlphaPerPos(p);
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 200, H = 44;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+  const n = alphas.length;
+  const pad = 2, barW = (W - pad * (n + 1)) / n;
+  alphas.forEach((a, i) => {
+    const x = pad + i * (barW + pad);
+    const bh = Math.max(2, a * (H - 14));
+    const y = H - 10 - bh;
+    const g = ctx.createLinearGradient(0, y, 0, y + bh);
+    g.addColorStop(0, '#00c896');
+    g.addColorStop(1, '#00ab80');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.roundRect(x, y, barW, bh, 2);
+    ctx.fill();
+    ctx.fillStyle = '#7a8fa8';
+    ctx.font = `${Math.max(7, Math.min(9, barW - 1))}px ui-monospace,monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText(a.toFixed(2), x + barW / 2, H - 1);
+  });
+}
+
+function syn(toId, fromId) {
+  document.getElementById(toId).value = document.getElementById(fromId).value;
+  update();
+}
+
+function onPreset() {
+  const key = document.getElementById('gpuPreset').value;
+  if (key === 'custom') return;
+  const g = GPUS[key];
+  const dtype = document.getElementById('wDtype').value;
+  document.getElementById('peakFlops').value = g[dtype] ?? g.fp16;
+  document.getElementById('peakBW').value = g.bw;
+  document.getElementById('vramGb').value = g.vram;
+  update();
+}
+
+function onCustom() {
+  document.getElementById('gpuPreset').value = 'custom';
+  update();
+}
+
+function onDtype() {
+  const key = document.getElementById('gpuPreset').value;
+  if (key !== 'custom') {
+    const g = GPUS[key];
+    const dtype = document.getElementById('wDtype').value;
+    document.getElementById('peakFlops').value = g[dtype] ?? g.fp16;
+  }
+  update();
+}
+
+function onSdMethod() {
+  const m = document.getElementById('sdMethod').value;
+  ['dspark','mtp','draft','eagle','ngram'].forEach(id => {
+    document.getElementById('pm-' + id).style.display = id === m ? 'flex' : 'none';
+  });
+  update();
+}
+
+function toggleDocs(el) {
+  const body = document.getElementById('docsBody');
+  const isHidden = body.style.display === 'none';
+  body.style.display = isHidden ? 'block' : 'none';
+  el.classList.toggle('open', isHidden);
+}
+
+function parseVLLMCmd() {
+  const raw = document.getElementById('vllmCmd').value;
+  const st  = document.getElementById('parseStatus');
+  if (!raw.trim()) { st.style.display='none'; return; }
+
+  // Flatten continuation lines and YAML command blocks
+  let text = raw;
+  // Handle YAML: extract value after `command:` key
+  const yamlCmd = text.match(/command\s*:\s*[>|]?\s*\n([\s\S]*?)(?=\n\S|\s*$)/);
+  if (yamlCmd) text = yamlCmd[1];
+  text = text.replace(/\\\s*\n\s*/g, ' ').replace(/\n\s*/g, ' ');
+
+  // Extract all --flag (value) pairs
+  const flags = {};
+  const re = /--([a-z][a-z0-9-]*)(?:=|\s+)(?:'([^']*)'|"([^"]*)"|(\S+))/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    flags[m[1]] = m[2] ?? m[3] ?? m[4];
+  }
+  // Boolean flags (no value)
+  const boolRe = /--([a-z][a-z0-9-]+)(?=\s+--|$|\s*$)/g;
+  while ((m = boolRe.exec(text)) !== null) flags[m[1]] = 'true';
+
+  const applied = [];
+
+  // --model
+  if (flags['model']) {
+    document.getElementById('hfRepo').value = flags['model'];
+    applied.push('model: ' + flags['model']);
+    fetchHF();
+  }
+
+  // --dtype / --quantization → weight dtype
+  const dtypeMap = {
+    'auto':'bf16','float16':'fp16','fp16':'fp16','bfloat16':'bf16','bf16':'bf16',
+    'float8':'fp8','fp8':'fp8','fp8_e4m3fn':'fp8','fp8_e4m3':'fp8',
+    'int8':'int8','awq':'int4','gptq':'int4','gguf':'int4','squeezellm':'int8',
+    'bitsandbytes':'int8','marlin':'int4','fp8_e5m2':'fp8',
+  };
+  const rawDtype = flags['quantization'] || flags['dtype'] || '';
+  const mappedDtype = dtypeMap[rawDtype.toLowerCase()];
+  if (mappedDtype) {
+    document.getElementById('wDtype').value = mappedDtype;
+    applied.push('dtype: ' + mappedDtype);
+    onDtype();
+  }
+
+  // --kv-cache-dtype
+  const kvMap = { 'auto':'fp16','fp16':'fp16','fp8':'fp8','fp8_e4m3fn':'fp8','fp8_e4m3':'fp8','int8':'int8' };
+  if (flags['kv-cache-dtype']) {
+    const kv = kvMap[flags['kv-cache-dtype'].toLowerCase()];
+    if (kv) { document.getElementById('kvDtype').value = kv; applied.push('kv: ' + kv); }
+  }
+
+  // --tensor-parallel-size
+  if (flags['tensor-parallel-size']) {
+    const tp = Math.max(1, parseInt(flags['tensor-parallel-size']) || 1);
+    const sel = document.getElementById('tp');
+    // Pick nearest valid option
+    [1,2,4,8].forEach(v => { if (v <= tp) sel.value = v; });
+    applied.push('TP=' + sel.value);
+  }
+
+  // --max-num-seqs
+  if (flags['max-num-seqs']) {
+    document.getElementById('maxSeqs').value = flags['max-num-seqs'];
+    applied.push('max-seqs=' + flags['max-num-seqs']);
+  }
+
+  // --max-num-batched-tokens
+  if (flags['max-num-batched-tokens']) {
+    document.getElementById('maxBatch').value = flags['max-num-batched-tokens'];
+    applied.push('max-tokens=' + flags['max-num-batched-tokens']);
+  }
+
+  // --max-model-len → context length
+  if (flags['max-model-len']) {
+    const v = parseInt(flags['max-model-len']);
+    document.getElementById('ctx').value = v;
+    document.getElementById('ctxR').value = Math.min(v, 131072);
+    applied.push('ctx=' + v);
+  }
+
+  // --gpu-memory-utilization → note in status only
+  if (flags['gpu-memory-utilization']) applied.push('gpu-util=' + flags['gpu-memory-utilization']);
+
+  // --speculative-config (vLLM v0.6+)
+  const sdSpec = flags['speculative-config'] || flags['speculative-model'];
+  const sdK = flags['num-speculative-tokens'];
+  if (sdSpec || sdK) {
+    document.getElementById('sdOn').checked = true;
+    if (sdK) {
+      document.getElementById('kv').value = sdK;
+      document.getElementById('kR').value = Math.min(parseInt(sdK), 16);
+    }
+    if (sdSpec && sdSpec !== 'true') {
+      try {
+        const cfg = JSON.parse(sdSpec);
+        const methodMap = { 'ngram':'ngram','prompt_lookup':'ngram','draft_model':'draft','eagle':'eagle','medusa':'eagle','deepseek_mtp':'mtp' };
+        const method = methodMap[cfg.method] || 'dspark';
+        document.getElementById('sdMethod').value = method;
+        if (cfg.num_speculative_tokens) {
+          document.getElementById('kv').value = cfg.num_speculative_tokens;
+          document.getElementById('kR').value = Math.min(cfg.num_speculative_tokens, 16);
+        }
+        onSdMethod();
+        applied.push('SD: ' + method + ' k=' + (cfg.num_speculative_tokens || sdK || '?'));
+      } catch {
+        // speculative-model is a model ID string
+        document.getElementById('sdMethod').value = 'draft';
+        onSdMethod();
+        applied.push('SD: draft k=' + (sdK || '?'));
+      }
+    } else if (sdK) {
+      applied.push('SD: k=' + sdK);
+    }
+  }
+
+  st.style.display = 'block';
+  if (applied.length) {
+    st.style.color = '#00c896';
+    st.textContent = '✓ ' + applied.join('  ·  ');
+  } else {
+    st.style.color = '#f87171';
+    st.textContent = '✗ No recognizable vLLM flags found';
+  }
+
+  update();
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// GPU ACCESSORS
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function gpuFlops(dtype) {
+  const key = document.getElementById('gpuPreset').value;
+  if (key === 'custom') return +document.getElementById('peakFlops').value;
+  const g = GPUS[key];
+  return g[dtype] ?? g.fp16 ?? +document.getElementById('peakFlops').value;
+}
+const gpuBW   = () => +document.getElementById('peakBW').value;
+const gpuVRAM = () => +document.getElementById('vramGb').value;
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// MODEL PARSING
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function parseModel(c) {
+  const arch  = (c.architectures || ['Unknown'])[0];
+  const H     = c.hidden_size || c.d_model || 4096;
+  const L     = c.num_hidden_layers || c.n_layer || 32;
+  const n_h   = c.num_attention_heads || c.n_head || 32;
+  const n_kv  = c.num_key_value_heads || n_h;
+  const hd    = c.head_dim || Math.floor(H / n_h);
+  const vocab = c.vocab_size || 32000;
+
+  const is_moe   = !!(c.num_experts || c.num_local_experts || c.n_routed_experts || c.moe_intermediate_size);
+  const n_exp    = c.num_experts || c.num_local_experts || c.n_routed_experts || 1;
+  const top_k    = c.num_experts_per_tok || c.top_k || 1;
+  const f_dense  = c.first_k_dense_replace || 0;
+  let ffn_sz     = c.intermediate_size || Math.floor(H * 8 / 3);
+  if (is_moe && c.moe_intermediate_size) ffn_sz = c.moe_intermediate_size;
+  const sh_ffn   = c.shared_expert_intermediate_size || 0;
+  const is_mla   = !!(c.kv_lora_rank);
+  const has_swa  = !!(c.sliding_window || c.use_sliding_window);
+
+  // Approx param count
+  const ap_layer = H * (n_h + 2 * n_kv) * hd + n_h * hd * H;
+  const fp_layer = is_moe
+    ? n_exp * ffn_sz * H * 3 + sh_ffn * H * 3
+    : ffn_sz * H * 3;
+  const total_p  = L * (ap_layer + fp_layer) + vocab * H * 2;
+
+  return { arch, H, L, n_h, n_kv, hd, vocab, ffn_sz, is_moe, n_exp, top_k, f_dense, sh_ffn,
+           is_mla, has_swa, ap_layer, fp_layer, total_p, gqa: Math.floor(n_h / n_kv) };
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// HF FETCH / UPLOAD / PARSE
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+async function fetchHF() {
+  const repo = document.getElementById('hfRepo').value.trim();
+  if (!repo) return;
+  const h = document.getElementById('fetchHint');
+  h.style.display = 'block'; h.style.color = '#7c8fa8'; h.textContent = 'Fetching...';
+  const urls = [
+    `https://huggingface.co/${repo}/resolve/main/config.json`,
+    `https://raw.githubusercontent.com/${repo}/main/config.json`,
+  ];
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { mode: 'cors' });
+      if (r.ok) {
+        const j = await r.json();
+        document.getElementById('configJson').value = JSON.stringify(j, null, 2);
+        setModel(j);
+        h.textContent = '✓ Fetched'; h.style.color = '#34d399'; return;
+      }
+    } catch {}
+  }
+  h.textContent = '✗ CORS blocked — paste config.json manually'; h.style.color = '#f87171';
+}
+
+function uploadJson(inp) {
+  const f = inp.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = e => { try { const j = JSON.parse(e.target.result); document.getElementById('configJson').value = JSON.stringify(j, null, 2); setModel(j); } catch { alert('Invalid JSON'); } };
+  r.readAsText(f);
+}
+
+function parseJson() {
+  try { setModel(JSON.parse(document.getElementById('configJson').value)); }
+  catch (e) { alert('JSON error: ' + e.message); }
+}
+
+function setModel(j) {
+  model = parseModel(j);
+  renderTopBar();
+  update();
+}
+
+function renderTopBar() {
+  const m = model;
+  const bs = [];
+  if (m.is_moe)  bs.push(`<span class="badge b-purple">MoE ${m.n_exp}E top${m.top_k}</span>`);
+  if (m.gqa > 1) bs.push(`<span class="badge b-green">GQA ×${m.gqa}</span>`);
+  if (m.is_mla)  bs.push(`<span class="badge b-yellow">MLA (approx)</span>`);
+  if (m.has_swa) bs.push(`<span class="badge b-yellow">SWA ⚠</span>`);
+  const B = (m.total_p / 1e9).toFixed(1);
+  document.getElementById('topBar').innerHTML =
+    `<span style="font-weight:600;color:var(--text)">${m.arch}</span>
+     ${bs.join('')}
+     <span style="color:var(--dim);font-size:11px">H=${m.H} L=${m.L} h=${m.n_h}/kv=${m.n_kv} hd=${m.hd} FFN=${m.ffn_sz} ≈${B}B</span>`;
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// PARAMETER COLLECTION
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function getP() {
+  return {
+    B:        +document.getElementById('batch').value  || 1,
+    ctx:      +document.getElementById('ctx').value    || 2048,
+    pref:     +document.getElementById('pref').value   || 0,
+    maxSeqs:  +document.getElementById('maxSeqs').value || 256,
+    maxBatch: +document.getElementById('maxBatch').value || 8192,
+    wDtype:   document.getElementById('wDtype').value,
+    kvDtype:  document.getElementById('kvDtype').value,
+    tp:       +document.getElementById('tp').value || 1,
+    mfu:      +document.getElementById('mfu').value || 0.5,
+    mbu:      +document.getElementById('mbu').value || 0.8,
+    fixedMs:  +document.getElementById('fixedMs').value || 2,
+    sdOn:     document.getElementById('sdOn').checked,
+    sdMethod: document.getElementById('sdMethod').value,
+    k:        +document.getElementById('kv').value || 7,
+    alpha:      +document.getElementById('alpha').value || 0.7,
+    alphaModel: document.getElementById('alphaModel').value,
+    beta:       +document.getElementById('beta').value || 0.9,
+    delta:      +document.getElementById('delta').value || 0.05,
+    draftMs:  +document.getElementById('draftMs').value || 1,
+    mtpH:     +document.getElementById('mtpH').value || 1,
+    draftP:   +document.getElementById('draftP').value || 0.5,
+    eagleP:   +document.getElementById('eagleP').value || 0.3,
+  };
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// DRAFT OVERHEAD CALCULATION
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function draftOverhead(p, m, F, BW, bw) {
+  if (!p.sdOn) return 0;
+  const T = Math.min(p.B, p.maxSeqs);
+  switch (p.sdMethod) {
+    case 'dspark':
+      // Fixed user-configured overhead
+      return p.draftMs;
+
+    case 'mtp': {
+      // k prediction heads run in same forward pass, each head ≈ H × H × 2 params
+      // All heads run in parallel (one pass), memory-bound typically
+      const headP = p.mtpH * m.H * m.H * 2;
+      const fl = 2 * T * headP;
+      const by = headP * bw;
+      return Math.max(fl / F, by / BW) * 1000;
+    }
+
+    case 'draft': {
+      // k sequential forward passes through draft model
+      const dp = p.draftP * 1e9;
+      const fl_one = 2 * T * dp;
+      const by_one = dp * bw;
+      return p.k * Math.max(fl_one / F, by_one / BW) * 1000;
+    }
+
+    case 'eagle': {
+      // One pass through aux model (all k drafts in parallel)
+      const ep = p.eagleP * 1e9;
+      const fl = 2 * T * ep;
+      const by = ep * bw;
+      return Math.max(fl / F, by / BW) * 1000;
+    }
+
+    case 'ngram':
+      return 0.05;
+
+    default:
+      return 1;
+  }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// CORE STEP CALCULATION
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function mkOp(name, T, fl, by, color, F, BW) {
+  const AI = fl / by;
+  const tc = fl / F * 1000;
+  const tm = by / BW * 1000;
+  const t  = Math.max(tc, tm);
+  return { name, T, fl, by, AI, tc, tm, t, color };
+}
+
+function getAlphaPerPos(p) {
+  const { k, alpha, alphaModel, beta, delta } = p;
+  const arr = [];
+  for (let i = 1; i <= k; i++) {
+    if (alphaModel === 'geo') arr.push(Math.max(0, Math.min(1, alpha * Math.pow(beta, i - 1))));
+    else if (alphaModel === 'linear') arr.push(Math.max(0, Math.min(1, alpha - delta * (i - 1))));
+    else arr.push(alpha);
+  }
+  return arr;
+}
+
+function calcExpTokens(alphas) {
+  // E[accepted] = sum_{i=0}^{k} prod_{j=0}^{i-1} alpha_j
+  // = 1 + alpha_1 + alpha_1*alpha_2 + ...
+  let acc = 1, prod = 1;
+  for (let i = 0; i < alphas.length; i++) {
+    prod *= alphas[i];
+    acc += prod;
+  }
+  return acc;
+}
+
+function calcStep(m, p) {
+  const { B, ctx, pref, maxSeqs, maxBatch, wDtype, kvDtype, tp, mfu, mbu, fixedMs, sdOn, k } = p;
+
+  const bw  = BYTES[wDtype] || 2;
+  const bkv = BYTES[kvDtype] || 2;
+  const F_T = gpuFlops(wDtype);
+  const BW_G = gpuBW();
+  const F   = F_T * 1e12 * mfu;
+  const BW  = BW_G * 1e9 * mbu;
+
+  const ridgeAI = F_T / BW_G * 1000;  // FLOPs/byte
+  const Tstar   = ridgeAI * bw / 2;    // crossover batch for linear layers
+
+  const T_dec = Math.min(B, maxSeqs);
+  // With SD, verify pass processes (k+1) tokens per request
+  const T_sd  = sdOn ? T_dec * (k + 1) : T_dec;
+  const T_cap = Math.min(T_sd + pref, maxBatch);
+  const T_eff = Math.min(T_sd, T_cap);
+
+  if (!m) return { ridgeAI, Tstar, ops: [], step: 0, tps: 0, tpsR: 0, sdAcc: 1, T_dec, T_eff, F_T, BW_G };
+
+  const { H, L, n_h, n_kv, hd, ffn_sz, is_moe, n_exp, top_k, f_dense, sh_ffn } = m;
+  const L_moe = Math.max(L - f_dense, 0);
+  const L_dns = f_dense;
+
+  const ops = [];
+
+  // 1. Attention linear projections (QKV + O), all layers, split by TP
+  const p_attn = (H * (n_h + 2 * n_kv) * hd + n_h * hd * H) * L / tp;
+  ops.push(mkOp('Attn Linear (QKV+O)', T_eff, 2 * T_eff * p_attn, p_attn * bw, '#3b82f6', F, BW));
+
+  // 2. Decode attention (KV cache reads)
+  //    FLOPs: 4 × T_eff × n_h × hd × ctx × L  (QK^T + softmax·V)
+  //    Bytes: T_dec × ctx × n_kv × hd × 2 × bkv × L  (each request reads full KV)
+  const fl_da = 4 * T_eff * n_h * hd * ctx * L;
+  const by_da = T_dec * ctx * n_kv * hd * 2 * bkv * L / tp;
+  ops.push(mkOp('Decode Attention', T_eff, fl_da, by_da, '#f59e0b', F, BW));
+
+  // 3. FFN / MoE
+  if (is_moe) {
+    if (L_moe > 0) {
+      // Expected active experts for batch T_eff (uniform routing assumption)
+      const E_act = n_exp * (1 - Math.pow(1 - top_k / n_exp, Math.max(T_eff, 1)));
+      const fl_moe = 2 * T_eff * top_k * ffn_sz * H * 3 * L_moe / tp;
+      const by_moe = E_act * ffn_sz * H * 3 * bw * L_moe / tp;
+      ops.push(mkOp(`MoE FFN (E_act≈${E_act.toFixed(1)}/${n_exp})`, T_eff, fl_moe, by_moe, '#c084fc', F, BW));
+      if (sh_ffn > 0) {
+        const fl_sh = 2 * T_eff * sh_ffn * H * 3 * L_moe / tp;
+        const by_sh = sh_ffn * H * 3 * bw * L_moe / tp;
+        ops.push(mkOp('Shared Expert FFN', T_eff, fl_sh, by_sh, '#a855f7', F, BW));
+      }
+    }
+    if (L_dns > 0) {
+      const pf = ffn_sz * H * 3 * L_dns / tp;
+      ops.push(mkOp('Dense FFN (first layers)', T_eff, 2 * T_eff * pf, pf * bw, '#10b981', F, BW));
+    }
+  } else {
+    const pf = ffn_sz * H * 3 * L / tp;
+    ops.push(mkOp('Dense FFN', T_eff, 2 * T_eff * pf, pf * bw, '#10b981', F, BW));
+  }
+
+  // 4. Chunked prefill (if any)
+  if (pref > 0) {
+    const P = Math.max(0, Math.min(pref, T_cap - T_eff));
+    if (P > 0) {
+      const p_plin = m.ap_layer * L / tp + (is_moe ? top_k * ffn_sz * H * 3 * L_moe / tp : ffn_sz * H * 3 * L / tp);
+      ops.push(mkOp(`Prefill Linear (${P}t)`, P, 2 * P * p_plin, p_plin * bw, '#ef4444', F, BW));
+      const fl_pa = 2 * P * P * n_h * hd * L;
+      const by_pa = 3 * P * n_h * hd * L * 2;
+      ops.push(mkOp(`Prefill Attn (${P}t)`, P, fl_pa, by_pa, '#f97316', F, BW));
+    }
+  }
+
+  // Draft overhead
+  const draftMs = draftOverhead(p, m, F, BW, bw);
+  if (sdOn && draftMs > 0) {
+    ops.push({ name: `Draft Overhead (${p.sdMethod})`, T: T_dec, fl: 0, by: 0, AI: 0, tc: 0, tm: 0, t: draftMs, color: '#64748b', isDraft: true });
+  }
+
+  // Totals
+  const opTime  = ops.reduce((s, o) => s + o.t, 0);
+  const step    = opTime + fixedMs;
+  const sdAcc   = sdOn ? calcExpTokens(getAlphaPerPos(p)) : 1;
+  const tokStep = sdOn ? T_dec * sdAcc : T_dec;
+  const tps     = tokStep / (step / 1000);
+  const tpsR    = tps / T_dec;
+
+  // Baseline (no SD) for speedup comparison
+  let speedup = null;
+  if (sdOn) {
+    const p_base = { ...p, sdOn: false };
+    const r_base = calcStep(m, p_base);
+    speedup = r_base.step > 0 ? (sdAcc * r_base.step) / step : null;
+  }
+
+  // VRAM
+  const wGB      = m.total_p * bw / tp / 1e9;
+  const kvGB     = T_dec * ctx * n_kv * hd * 2 * bkv * L / 1e9;
+  const vramUsed = wGB + kvGB;
+
+  return { ridgeAI, Tstar, ops, opTime, step, tps, tpsR, sdAcc, tokStep, T_dec, T_eff,
+           speedup, wGB, kvGB, vramUsed, F_T, BW_G };
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// CHART
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+let _ridgeAI = 0;
+
+const regionPlugin = {
+  id: 'regions',
+  afterDraw(chart) {
+    if (!_ridgeAI) return;
+    const { ctx, chartArea: ca, scales: { x } } = chart;
+    const rx = x.getPixelForValue(_ridgeAI);
+    if (rx < ca.left || rx > ca.right) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,200,150,0.04)';
+    ctx.fillRect(ca.left, ca.top, rx - ca.left, ca.bottom - ca.top);
+    ctx.fillStyle = 'rgba(59,130,246,0.04)';
+    ctx.fillRect(rx, ca.top, ca.right - rx, ca.bottom - ca.top);
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(0,200,150,0.5)';
+    ctx.textAlign = 'left';
+    ctx.fillText('◀  MEMORY-BOUND', ca.left + 8, ca.top + 8);
+    ctx.fillStyle = 'rgba(96,165,250,0.5)';
+    ctx.textAlign = 'right';
+    ctx.fillText('COMPUTE-BOUND  ▶', ca.right - 8, ca.top + 8);
+    ctx.fillStyle = '#00c896';
+    ctx.textAlign = 'center';
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.fillText('ridge = ' + Math.round(_ridgeAI), rx, ca.bottom + 18);
+    ctx.restore();
+  }
+};
+
+function initChart() {
+  Chart.register(regionPlugin);
+  chartInst = new Chart(document.getElementById('chart').getContext('2d'), {
+    type: 'scatter',
+    data: { datasets: [] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: { duration: 0 },
+      scales: {
+        x: {
+          type: 'logarithmic',
+          title: { display: true, text: 'Arithmetic Intensity (FLOPs / byte)', color: '#3d5068', font: { size: 11 } },
+          grid: { color: '#111827' }, ticks: { color: '#3d5068', font: { size: 10 } },
+          min: 0.5, max: 20000,
+        },
+        y: {
+          type: 'logarithmic',
+          title: { display: true, text: 'Attainable Performance (TFLOPS)', color: '#3d5068', font: { size: 11 } },
+          grid: { color: '#111827' }, ticks: { color: '#3d5068', font: { size: 10 } },
+        },
+      },
+      plugins: {
+        legend: { labels: { color: '#7a8fa8', boxWidth: 10, padding: 10, font: { size: 11 } } },
+        tooltip: {
+          callbacks: {
+            label: c => {
+              const d = c.raw;
+              return d._n ? [`${d._n}`, `AI: ${fmt(d.x)} ops/B`, `Perf: ${fmt(d.y)} TFLOPS`] : `(${fmt(d.x)}, ${fmt(d.y)})`;
+            }
+          }
+        }
+      },
+    }
+  });
+}
+
+function fmt(n) {
+  if (!isFinite(n) || n <= 0) return '—';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  if (n >= 1)    return n.toFixed(2);
+  return n.toExponential(2);
+}
+
+function updateChart(res) {
+  if (!chartInst) return;
+  const { F_T, BW_G } = res;
+
+  // Build roofline curve
+  const roof = [];
+  for (let ai = 0.5; ai <= 20000; ai *= 1.25) roof.push({ x: ai, y: Math.min(ai * BW_G / 1000, F_T) });
+
+  const ridgeAI = res.ridgeAI;
+  _ridgeAI = ridgeAI;
+  const ds = [
+    {
+      label: `Roofline  |  ${fmt(F_T)} TFLOPS  ·  ${fmt(BW_G)} GB/s`,
+      data: roof, type: 'line',
+      borderColor: '#4b6080', borderWidth: 2, pointRadius: 0, fill: false, tension: 0, order: 10,
+    },
+    {
+      label: `Ridge ≈ ${Math.round(ridgeAI)} ops/byte`,
+      data: [{ x: ridgeAI, y: F_T * 0.0003 }, { x: ridgeAI, y: F_T * 5 }],
+      type: 'line',
+      borderColor: '#00c896', borderWidth: 2, borderDash: [8, 4], pointRadius: 0, fill: false, order: 9,
+    },
+  ];
+
+  if (res.ops) {
+    for (const op of res.ops) {
+      if (op.isDraft || !op.AI || !isFinite(op.AI) || op.AI <= 0) continue;
+      const y = Math.min(op.AI * BW_G / 1000, F_T);
+      ds.push({
+        label: op.name,
+        data: [{ x: op.AI, y, _n: op.name }],
+        backgroundColor: op.color + 'cc', borderColor: op.color,
+        pointRadius: 10, pointHoverRadius: 13, order: 1,
+      });
+    }
+  }
+
+  chartInst.data.datasets = ds;
+  chartInst.update();
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// METRICS
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function mc(label, value, unit, cls = '') {
+  return `<div class="mc ${cls}">
+    <div class="mc-label">${label}</div>
+    <div class="mc-val">${value}<span class="mc-unit"> ${unit}</span></div>
+  </div>`;
+}
+
+function updateMetrics(res, p) {
+  const el = document.getElementById('metrics');
+  if (!model) {
+    el.innerHTML = mc('Status', 'No Model', 'loaded');
+    return;
+  }
+
+  const { step, tps, tpsR, sdAcc, ops, vramUsed, ridgeAI, Tstar, speedup } = res;
+  const realOps = ops.filter(o => !o.isDraft && o.AI > 0);
+  const bot = realOps.reduce((b, o) => o.t > b.t ? o : b, { t: 0, name: '—', tm: 0, tc: 0 });
+  const isMem = bot.tm >= bot.tc;
+
+  const vUsed = vramUsed.toFixed(1);
+  const vTot  = gpuVRAM();
+  const vPct  = (vramUsed / vTot * 100).toFixed(0);
+  const vCls  = vramUsed > vTot ? 'err' : vramUsed > vTot * 0.9 ? 'warn' : 'ok';
+  const tpsStr = tps >= 1000 ? (tps / 1000).toFixed(2) + 'k' : tps.toFixed(0);
+
+  let html = '';
+  html += mc('Step Time',      step.toFixed(2),     'ms');
+  html += mc('Decode Thpt',    tpsStr,              'tok/s',    'info');
+  html += mc('Per Request',    tpsR.toFixed(1),     'tok/s/req');
+  html += mc('Bottleneck',     isMem ? 'Mem-Bound' : 'Compute', bot.name, isMem ? 'warn' : 'ok');
+  html += mc('Ridge',          Math.round(ridgeAI), 'ops/byte');
+  html += mc('T* (crossover)', Math.round(Tstar),   'tokens');
+  html += mc('VRAM Est.',      `${vUsed}/${vTot}`,  `GB (${vPct}%)`, vCls);
+
+  if (p.sdOn) {
+    const methodLabel = SD_LABELS[p.sdMethod] || 'SD';
+    html += mc('Accepted/step', sdAcc.toFixed(2), `tok/req (${methodLabel})`, 'info');
+    if (speedup != null) {
+      const spCls = speedup >= 1.3 ? 'ok' : speedup < 1 ? 'warn' : '';
+      html += mc('SD Speedup', speedup.toFixed(2) + '×', 'vs baseline', spCls);
+    }
+  }
+
+  el.innerHTML = html;
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// OPERATOR TABLE
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function updateTable(res) {
+  const tbody = document.getElementById('opBody');
+  if (!model || !res.ops?.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--dim);text-align:center;padding:10px">Load a model</td></tr>';
+    return;
+  }
+
+  const total = res.opTime;
+  tbody.innerHTML = res.ops.map(op => {
+    const pct    = (op.t / total * 100).toFixed(1);
+    const isMem  = op.tm >= op.tc;
+    const aiStr  = op.isDraft ? '—' : op.AI < 1 ? op.AI.toExponential(1) : op.AI.toFixed(1);
+    const bound  = op.isDraft
+      ? '<span class="badge b-blue" style="background:#111827;color:#3d5068">overhead</span>'
+      : `<span class="badge ${isMem ? 'b-yellow' : 'b-blue'}">${isMem ? 'MEM' : 'COMP'}</span>`;
+    return `<tr>
+      <td><span class="dot" style="background:${op.color}"></span>${op.name}</td>
+      <td style="font-variant-numeric:tabular-nums">${op.T}</td>
+      <td style="font-variant-numeric:tabular-nums">${aiStr}</td>
+      <td style="font-variant-numeric:tabular-nums">${op.t.toFixed(3)}</td>
+      <td style="font-variant-numeric:tabular-nums">${pct}%</td>
+      <td>${bound}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// MAIN UPDATE
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function update() {
+  const p = getP();
+
+  // Show/hide SD body
+  document.getElementById('sdBody').style.display = p.sdOn ? 'block' : 'none';
+  drawAlphaCanvas(p);
+
+  const res = calcStep(model, p);
+  updateChart(res);
+  updateMetrics(res, p);
+  updateTable(res);
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// INIT
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+document.addEventListener('DOMContentLoaded', () => {
+  initChart();
+  onPreset();
+  onSdMethod();
+  updateAlphaUI();
+  update();
+});
+</script>
+</body>
+</html>
